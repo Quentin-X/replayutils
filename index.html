@@ -291,6 +291,9 @@
                     would be downloaded. Open it and paste the schematic based on the offset given at the end of the
                     file name. Block edits recorded during the replay are applied, so you get the latest state of each
                     chunk.</p>
+                <p style="color: var(--text-muted); margin-bottom: 1rem;"><b>Note:</b> "Press to code" boards won't run
+                    after pasting, because their author isn't the world owner. Replace those boards with new ones that
+                    you place yourself.</p>
                 <div class="controls-group">
                     <label for="maxChunks">Max total chunks per file, including air (lower this if a file
                         doesn't load):</label>
@@ -518,38 +521,72 @@
             return true;
         }
 
+        // bloxd.io's own saves store board text twice (text and uncensoredText); replays only record text
+        // boards only showed their text in-game with ownership fields, so this ID is used for all of them
+        const BOARD_OWNER_ID = 'fQVssL_RzkwXNGDSveJ1y';
+
+        function fixBoardData(str) {
+            const data = JSON.parse(str);
+            const shared = data?.persisted?.shared;
+            if (typeof shared?.text !== 'string') return str;
+            shared.uncensoredText ??= shared.text;
+            // boards only showed their text in-game once these ownership fields were present
+            data.persisted.author ??= BOARD_OWNER_ID;
+            data.persisted.builder ??= BOARD_OWNER_ID;
+            data.persisted.builderCanEditCode ??= true;
+            return JSON.stringify(data);
+        }
+
         /* Same terrain pipeline as the Node tool: initial chunks, chunk add/remove events, then block edits in tick order. */
         function buildTerrain(r) {
             const chunks = new Map();
             editsApplied = 0;
             editsSkipped = 0;
-            const setChunk = (p, rle) => { readRuns(rle); chunks.set(p.join(','), { p, b: rle }); };
+            // block data is kept per chunk, keyed by local "x,y,z"
+            const setChunk = (p, rle, shared) => {
+                readRuns(rle);
+                const data = new Map();
+                for (const e of JSON.parse(shared || '[]')) data.set(e.pos.join(','), JSON.stringify(e.data));
+                chunks.set(p.join(','), { p, b: rle, data });
+            };
+            const local = p => p.map(v => ((v % 32) + 32) % 32);
+            const chunkAt = p => chunks.get(p.map(v => Math.floor(v / 32)).join(','));
+            const setData = (q, pos, value) => {
+                // replay change events wrap the text as { string: "..." }
+                const str = typeof value === 'string' ? value : value?.string;
+                const k = local(pos).join(',');
+                if (str) q.data.set(k, str); else q.data.delete(k);
+            };
 
-            r.initialChunks.forEach(c => setChunk(c.chunkPos, c.rle));
+            r.initialChunks.forEach(c => setChunk(c.chunkPos, c.rle, c.sharedBlockData));
             for (const t of r.ticks) {
                 for (const e of t.structuralEvents) {
                     if (e.chunkAdded || e.chunkRemoved) {
                         const c = e.chunkAdded || e.chunkRemoved;
-                        setChunk([c.chunkX, c.chunkY, c.chunkZ], c.rle);
+                        setChunk([c.chunkX, c.chunkY, c.chunkZ], c.rle, c.sharedBlockData);
                     }
                     if (e.wL) {
                         const p = e.wL.pos;
-                        const cp = p.map(v => Math.floor(v / 32));
-                        const q = chunks.get(cp.join(','));
+                        const q = chunkAt(p);
                         if (!q) { editsSkipped++; continue; }
                         const a = unpackChunk(q.b);
-                        const l = p.map(v => ((v % 32) + 32) % 32);
+                        const l = local(p);
                         a[l[0] * 1024 + l[1] * 32 + l[2]] = e.wL.toBlockId;
                         q.b = packChunk(a);
+                        if (e.wL.toBlockData || e.wL.fromBlockId !== e.wL.toBlockId) setData(q, p, e.wL.toBlockData);
                         editsApplied++;
+                    }
+                    if (e.setBlockData) {
+                        const q = chunkAt(e.setBlockData.pos);
+                        if (q) setData(q, e.setBlockData.pos, e.setBlockData.toBlockData);
                     }
                 }
             }
 
             const out = [];
-            for (const { p, b } of chunks.values()) {
+            for (const { p, b, data } of chunks.values()) {
                 if (isChunkEmpty(b)) continue;
-                out.push({ x: p[0], y: p[1], z: p[2], blocks: b });
+                out.push({ x: p[0], y: p[1], z: p[2], blocks: b, data });
             }
             return out.sort((a, b) => a.x - b.x || a.y - b.y || a.z - b.z);
         }
@@ -780,7 +817,7 @@
             const baseName = fileName.replace(/\.bloxdreplay$/i, '');
             const schemName = totalParts > 1 ? `part${partIndex + 1}_offset[X${offsetX}_Y${offsetY}_Z${offsetZ}]` : baseName;
 
-            const parts = [new Uint8Array([4, 0, 0, 0])];
+            const parts = [new Uint8Array([5, 0, 0, 0])];
             const nameBytes = new TextEncoder().encode(schemName);
             parts.push(avroInt32(nameBytes.length), nameBytes);
             parts.push(avroInt32(0), avroInt32(0), avroInt32(0));
@@ -790,8 +827,24 @@
                 parts.push(avroInt32(c.x), avroInt32(c.y), avroInt32(c.z));
                 parts.push(avroInt32(c.blocks.length), c.blocks);
             }
-            parts.push(avroInt32(0));
-            for (const v of [0, 4, 45, 14, 0, 0]) parts.push(avroInt32(v));
+            parts.push(avroInt32(0)); // end of chunks
+
+            // block data: positions are relative to this part's origin
+            const blockData = [];
+            for (const c of group) {
+                for (const [key, str] of c.data) {
+                    const [x, y, z] = key.split(',').map(Number);
+                    blockData.push([(c.x - minX) * 32 + x, (c.y - minY) * 32 + y, (c.z - minZ) * 32 + z, str]);
+                }
+            }
+            if (blockData.length) {
+                parts.push(avroInt32(blockData.length));
+                for (const [x, y, z, str] of blockData) {
+                    const bytes = new TextEncoder().encode(fixBoardData(str));
+                    parts.push(avroInt32(x), avroInt32(y), avroInt32(z), avroInt32(bytes.length), bytes);
+                }
+            }
+            for (const v of [0, 0, 0, 0, 0, 0]) parts.push(avroInt32(v)); // end of block data, global x/y/z, two empty lists
             return { binary: concatBuffers(parts), name: schemName };
         }
 
