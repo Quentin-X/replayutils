@@ -292,9 +292,9 @@
                     file name. Block edits recorded during the replay are applied, so you get the latest state of each
                     chunk.</p>
                 <div class="controls-group">
-                    <label for="maxChunks">Max chunks per split (above 3 might not work, lower if 3 doesn't
-                        work):</label>
-                    <input type="number" id="maxChunks" value="3" min="1" />
+                    <label for="maxChunks">Max non-empty chunks per split (lower this if a file doesn't
+                        load):</label>
+                    <input type="number" id="maxChunks" value="200" min="1" />
                     <button class="btn" id="btnDownloadSchem" disabled onclick="exportSchematic()">Download
                         .bloxdschem</button>
                 </div>
@@ -437,6 +437,8 @@
         let parsedData = null;
         let editsApplied = 0;
         let editsSkipped = 0;
+        // block-names.js is name -> id, so flip it to id -> name
+        const ID_TO_NAME = Object.fromEntries(Object.entries(BLOCK_NAMES).map(([name, id]) => [id, name]));
 
         function switchTab(tabId, btn) {
             document.querySelectorAll('.tab-btn').forEach(b => b.classList.remove('active'));
@@ -759,7 +761,14 @@
             const minZ = Math.min(...group.map(c => c.z)), maxZ = Math.max(...group.map(c => c.z));
 
             const offsetX = (minX - gMinX) * 32, offsetY = (minY - gMinY) * 32, offsetZ = (minZ - gMinZ) * 32;
-            const rel = group.map(c => ({ x: c.x - minX, y: c.y - minY, z: c.z - minZ, blocks: c.blocks }));
+            // bloxd.io rejects schematics with gaps (400 Bad Request), so fill every missing chunk with air
+            const byPos = new Map(group.map(c => [`${c.x},${c.y},${c.z}`, c.blocks]));
+            const air = packChunk(new Uint32Array(32768));
+            const rel = [];
+            for (let x = minX; x <= maxX; x++)
+                for (let y = minY; y <= maxY; y++)
+                    for (let z = minZ; z <= maxZ; z++)
+                        rel.push({ x: x - minX, y: y - minY, z: z - minZ, blocks: byPos.get(`${x},${y},${z}`) ?? air });
             const sizeX = (maxX - minX + 1) * 32, sizeY = (maxY - minY + 1) * 32, sizeZ = (maxZ - minZ + 1) * 32;
 
             const baseName = fileName.replace(/\.bloxdreplay$/i, '');
@@ -884,7 +893,7 @@
             const sortedBlocks = Object.entries(blockCounts).sort((a, b) => b[1] - a[1]);
             document.getElementById('blockTypesCount').innerText = sortedBlocks.length;
             document.getElementById('blocksTable').querySelector('tbody').innerHTML = sortedBlocks.map(([id, count]) =>
-                `<tr><td><b>${id}</b></td><td>${esc(BLOCK_NAMES[id] || 'Unknown Block')}</td><td>${count}</td></tr>`
+                `<tr><td><b>${id}</b></td><td>${esc(ID_TO_NAME[id] || 'Unknown Block')}</td><td>${count}</td></tr>`
             ).join('');
 
             document.getElementById('playerCount').innerText = parsedData.players.length;
