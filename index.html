@@ -292,8 +292,8 @@
                     file name. Block edits recorded during the replay are applied, so you get the latest state of each
                     chunk.</p>
                 <div class="controls-group">
-                    <label for="maxChunks">Max non-empty chunks per split (lower this if a file doesn't
-                        load):</label>
+                    <label for="maxChunks">Max total chunks per file, including air (lower this if a file
+                        doesn't load):</label>
                     <input type="number" id="maxChunks" value="200" min="1" />
                     <button class="btn" id="btnDownloadSchem" disabled onclick="exportSchematic()">Download
                         .bloxdschem</button>
@@ -732,24 +732,30 @@
             return res;
         }
 
-        function splitByXColumns(chunks, limit) {
-            const columns = new Map();
+        // Total chunks a part will contain, including the air chunks added to fill gaps
+        function boxVolume(chunks) {
+            return ['x', 'y', 'z'].reduce((total, k) => {
+                const v = chunks.map(c => c[k]);
+                return total * (Math.max(...v) - Math.min(...v) + 1);
+            }, 1);
+        }
+
+        // Packs slices along X into parts of at most `limit` total chunks. An oversized slice is split along Z, then Y.
+        function splitChunks(chunks, limit, axes = ['x', 'z', 'y']) {
+            if (boxVolume(chunks) <= limit) return [chunks];
+            const [axis, ...rest] = axes;
+            const slices = new Map();
             for (const c of chunks) {
-                if (!columns.has(c.x)) columns.set(c.x, []);
-                columns.get(c.x).push(c);
+                if (!slices.has(c[axis])) slices.set(c[axis], []);
+                slices.get(c[axis]).push(c);
             }
-            const xs = [...columns.keys()].sort((a, b) => a - b);
             const groups = [];
             let cur = [];
-            for (const x of xs) {
-                const col = columns.get(x).sort((a, b) => a.y - b.y || a.z - b.z);
-                if (col.length > limit) {
-                    if (cur.length) { groups.push(cur); cur = []; }
-                    for (let i = 0; i < col.length; i += limit) groups.push(col.slice(i, i + limit));
-                    continue;
-                }
-                if (cur.length && cur.length + col.length > limit) { groups.push(cur); cur = []; }
-                cur.push(...col);
+            for (const key of [...slices.keys()].sort((a, b) => a - b)) {
+                const slice = slices.get(key);
+                if (cur.length && boxVolume([...cur, ...slice]) > limit) { groups.push(cur); cur = []; }
+                if (boxVolume(slice) > limit) groups.push(...splitChunks(slice, limit, rest));
+                else cur.push(...slice);
             }
             if (cur.length) groups.push(cur);
             return groups;
@@ -800,9 +806,9 @@
                 const gMinZ = Math.min(...terrain.map(c => c.z));
 
                 const limitInput = parseInt(document.getElementById('maxChunks').value, 10);
-                const maxChunks = (isNaN(limitInput) || limitInput < 1) ? 50 : limitInput;
+                const maxChunks = (isNaN(limitInput) || limitInput < 1) ? 200 : limitInput;
 
-                const groups = splitByXColumns(terrain, maxChunks);
+                const groups = splitChunks(terrain, maxChunks);
                 const zip = new JSZip();
                 groups.forEach((group, index) => {
                     const { binary, name } = buildPartSchematic(group, index, groups.length, gMinX, gMinY, gMinZ);
